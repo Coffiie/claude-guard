@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# claude-guard: shows what changed in a folder's Claude Code config since you last
+# launched Claude there, and asks before starting it.
+# Watches .claude/ (settings, hooks, commands, agents), .mcp.json, CLAUDE.md, CLAUDE.local.md.
+# Usage: claude-guard [any claude args]     (or alias claude=claude-guard)
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+key=$(printf '%s' "$PWD" | cksum | cut -d' ' -f1)
+store="${CLAUDE_GUARD_HOME:-$HOME/.claude-guard}/$key"
+now=$(mktemp -d)
+trap 'rm -rf "$now"' EXIT
+
+# Copy every watched file into a temp tree, so we can diff it against the last launch.
+# The repo root, plus the folder you're in if that's somewhere below it.
+dirs=("$root"); [ "$PWD" != "$root" ] && dirs+=("$PWD")
+for d in "${dirs[@]}"; do
+  rel=${d#"$root"}; mkdir -p "$now/root$rel"
+  for f in .claude .mcp.json CLAUDE.md CLAUDE.local.md; do
+    [ -e "$d/$f" ] && cp -R "$d/$f" "$now/root$rel/" 2>/dev/null || true
+  done
+done
+printf '%s\n' "$root" > "$now/.path"
+
+hooks() {  # print every command a settings file would run
+  grep -rhoE '"command"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' "$1" 2>/dev/null \
+    | sed -E 's/^"command"[[:space:]]*:[[:space:]]*"//; s/"$//' | sed 's/^/    > /' || true
+}
+
+launch() { mkdir -p "$store"; rm -rf "$store"; cp -R "$now" "$store"; exec claude "$@"; }
+
+ask() {
+  printf '\n  Start Claude Code with this config? [y/N] '
+  read -r answer || answer=""
+  case "$answer" in y|Y|yes) launch "$@" ;; *) echo "  Not started. Nothing ran."; exit 1 ;; esac
+}
+
+if [ ! -d "$store" ]; then
+  echo "claude-guard: first launch here ($root)."
+  if [ -n "$(hooks "$now")" ]; then
+    echo "  This folder's config will run these commands:"
+    hooks "$now"
+    ask "$@"
+  fi
+  launch "$@"
+fi
+
+if diff -rq "$store" "$now" >/dev/null 2>&1; then
+  launch "$@"   # nothing changed since last time
+fi
+
+echo "claude-guard: Claude Code config changed since your last launch in $root"
+echo
+diff -ruN "$store" "$now" | sed -E "s#$store/?#last/#g; s#$now/?#now/#g" || true
+echo
+if [ -n "$(hooks "$now")" ]; then
+  echo "  Commands this config runs:"
+  hooks "$now"
+fi
+ask "$@"
